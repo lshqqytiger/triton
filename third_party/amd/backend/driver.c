@@ -112,7 +112,10 @@ static int checkDriverVersion(void *lib) {
 }
 
 bool initSymbolTable() {
-  void *lib = LoadLibrary("amdhip64_6.dll");
+  void *lib = LoadLibrary("amdhip64_7.dll");
+  if (!lib) {
+    lib = LoadLibrary("amdhip64_6.dll");
+  }
 
   // Go through the list of search paths to dlopen the first HIP driver library.
   if (!lib) {

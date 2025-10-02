@@ -377,7 +377,10 @@ static struct HIPSymbolTable hipSymbolTable;
 bool initSymbolTable() {{
   // Use the HIP runtime library loaded into the existing process if it exits.
   //void *lib = dlopen("libamdhip64.so", RTLD_NOLOAD);
-  void *lib = LoadLibrary("amdhip64_6.dll");
+  void *lib = LoadLibrary("amdhip64_7.dll");
+  if (!lib) {{
+    lib = LoadLibrary("amdhip64_6.dll");
+  }}
 
   // Otherwise, go through the list of search paths to dlopen the first HIP
   // driver library.
