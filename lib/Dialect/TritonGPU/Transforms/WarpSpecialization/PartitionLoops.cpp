@@ -21,6 +21,12 @@ using namespace triton::gpu;
 
 LogicalResult triton::gpu::partitionLoop(scf::ForOp loop) { return failure(); }
 
+LogicalResult inferIfOpPartitions(scf::IfOp ifOp) { return failure(); }
+
+LogicalResult inferReduceOpPartitions(triton::ReduceOp reduceOp) {
+  return failure();
+}
+
 //===----------------------------------------------------------------------===//
 // Pass Definition
 //===----------------------------------------------------------------------===//
@@ -41,7 +47,7 @@ struct PartitionLoops
 
 void PartitionLoops::runOnOperation() {
   // Collect for loops to warp specialize. This pass expects the loop to already
-  // be scheduled.
+  // be annotated with partitions.
   SmallVector<scf::ForOp> loops;
   getOperation().walk([&](scf::ForOp loop) {
     if (loop->hasAttrOfType<ArrayAttr>(kPartitionStagesAttrName))
@@ -49,6 +55,14 @@ void PartitionLoops::runOnOperation() {
   });
 
   for (scf::ForOp loop : loops) {
+    loop.walk([&](triton::ReduceOp reduceOp) {
+      if (failed(inferReduceOpPartitions(reduceOp)))
+        signalPassFailure();
+    });
+    loop.walk([&](scf::IfOp ifOp) {
+      if (failed(inferIfOpPartitions(ifOp)))
+        signalPassFailure();
+    });
     if (failed(partitionLoop(loop)))
       return signalPassFailure();
   }

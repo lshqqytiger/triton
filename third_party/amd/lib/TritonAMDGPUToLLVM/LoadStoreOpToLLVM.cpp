@@ -15,6 +15,7 @@
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Types.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
+#include "triton/Tools/LayoutUtils.h"
 
 using namespace mlir;
 using namespace mlir::triton::gpu;
@@ -199,6 +200,20 @@ Value emitRedundantThreadPredicate(
   return pred;
 }
 
+std::pair<Block *, Block *> emitBranch(RewriterBase &rewriter, Location loc,
+                                       Value cond) {
+  Block *currentBlock = rewriter.getInsertionBlock();
+  Block *after =
+      rewriter.splitBlock(currentBlock, rewriter.getInsertionPoint());
+  Block *body = rewriter.createBlock(after);
+  rewriter.setInsertionPointToEnd(currentBlock);
+  rewriter.create<LLVM::CondBrOp>(loc, cond, body, after);
+  rewriter.setInsertionPointToStart(body);
+  rewriter.create<LLVM::BrOp>(loc, after);
+  rewriter.setInsertionPointToStart(body);
+  return {body, after};
+}
+
 // Contains some helper functions for both Load and Store conversions.
 struct LoadStoreConversionBase {
   explicit LoadStoreConversionBase(const AMD::TargetInfo &targetInfo,
@@ -218,7 +233,7 @@ struct LoadStoreConversionBase {
   // Given a vector of values `elems` and a starting point `start`, create a
   // LLVM vector of length `vec` whose elements are `elems[start, ...,
   // elems+vec-1]`
-  Value packElementRangeIntoVector(ConversionPatternRewriter &rewriter,
+  Value packElementRangeIntoVector(RewriterBase &rewriter,
                                    const LLVMTypeConverter *typeConverter,
                                    Location loc, VectorType vecTy,
                                    ArrayRef<Value> elems, int64_t start) const {
@@ -296,12 +311,19 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
     }
     // Compute the blocked -> shared linear layout to check preconditions
     LinearLayout srcLayout = triton::gpu::toLinearLayout(srcTy);
-    LinearLayout sharedLayout = triton::gpu::toLinearLayout(dstTy);
+    LinearLayout sharedLayout;
+    if (auto paddedEnc = dyn_cast<triton::gpu::PaddedSharedEncodingAttr>(
+            dstTy.getEncoding())) {
+      sharedLayout = paddedEnc.getLinearComponent();
+    } else {
+      sharedLayout = triton::gpu::toLinearLayout(dstTy);
+    }
     LinearLayout srcToSharedLayout = srcLayout.invertAndCompose(sharedLayout);
 
     unsigned threadsPerWarp = lookupThreadsPerWarp(rewriter);
-    if (!hasSwizzling && !LLVM::AMD::canCoalesceWriteIntoSharedMemory(
-                             rewriter, srcToSharedLayout, threadsPerWarp)) {
+    if (!hasSwizzling &&
+        !LLVM::AMD::canCoalesceWriteIntoSharedMemory(
+            rewriter, srcToSharedLayout, threadsPerWarp, vectorSize)) {
       LDBG(op << " does not write coalesced into LDS and is not swizzled");
       return failure();
     }
@@ -314,82 +336,20 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
     return success();
   }
 
-  // Determine the vecTy per async load to LDS and collect the warp uniform
-  // shared memory addresses per vecTy. This will only emit the address
-  // calculation and not the actual loads.
-  std::pair<SmallVector<Value>, VectorType> emitWarpStartSharedAddresses(
-      RewriterBase &rewriter, Operation *op, RankedTensorType srcTy,
-      MemDescType dstTy, bool hasSwizzling, Type resElemTy, Value llDst) const {
-    auto loc = op->getLoc();
-    TritonLLVMOpBuilder b(loc, rewriter);
-
-    // On GFX9 the shared memory address is a scalar so we need to compute the
-    // start address by setting lane_id to 0 and ignore swizzling
-
-    if (hasSwizzling) {
-      // Overwrite the shared encoding with a non swizzled
-      // one to get the base address of the warp
-      // TODO (alex): this is only correct as long as the lds view is a
-      // contigous block. So this can break if we slice along the 2 minor
-      // dimensions.
-      auto dstEnc = cast<SwizzledSharedEncodingAttr>(dstTy.getEncoding());
-      auto flatSharedEnc = SwizzledSharedEncodingAttr::get(
-          op->getContext(), dstEnc.getVec(), 1, 1, dstEnc.getOrder(),
-          dstEnc.getCTALayout());
-      dstTy = MemDescType::get(dstTy.getShape(), dstTy.getElementType(),
-                               flatSharedEnc, dstTy.getMemorySpace());
-    }
-
-    auto smemObj = mlir::LLVM::getSharedMemoryObjectFromStruct(
-        loc, llDst, resElemTy, rewriter);
-    auto regLayout = triton::gpu::toLinearLayout(srcTy);
-
-    // The warp ID is always a scalar so we use the ThreadId from the first lane
-    // to compute the warp ID which improves codegen. shuffleIdx will be lowered
-    // to readlane 0 placing it into a SGPR and hinting at LLVM that it
-    // should use scalar ops which also allows it to better hoist values
-    Value tid =
-        targetInfo.shuffleIdx(rewriter, loc, getThreadId(rewriter, loc), 0);
-    int threadsPerWarp = triton::gpu::lookupThreadsPerWarp(rewriter);
-    Value warpSizeVal = b.i32_val(threadsPerWarp);
-    Value warpId = b.udiv(tid, warpSizeVal);
-
-    VectorType vecTy;
-    SmallVector<Value> warpStartAddrs;
-    bool ok = emitTransferBetweenRegistersAndShared(
-        regLayout, dstTy, resElemTy, {}, smemObj, loc, rewriter, targetInfo,
-        /*laneId=*/b.i32_val(0), warpId,
-        [&](VectorType vecTy_, Value shmemAddr) {
-          vecTy = vecTy_;
-          warpStartAddrs.push_back(shmemAddr);
-        });
-    assert(ok);
-
-    return {std::move(warpStartAddrs), vecTy};
-  }
-
   // For each load emit the computation to get the lane id offset which holds
   // the source pointers/offsets we need to store to shared memory
   SmallVector<Value>
   emitSwizzledLaneOffsets(RewriterBase &rewriter, Operation *op,
-                          RankedTensorType srcTy, MemDescType dstTy,
-                          bool hasSwizzling, Value llDst, Type resElemTy,
-                          VectorType vecTy) const {
+                          RankedTensorType srcTy, MemDescType swizzledTy,
+                          MemDescType flatTy, Value llDst, Type resElemTy,
+                          unsigned vec) const {
     auto loc = op->getLoc();
     TritonLLVMOpBuilder b(loc, rewriter);
-
-    // Create the non swizzled/flat encoding
-    auto dstEnc = cast<SwizzledSharedEncodingAttr>(dstTy.getEncoding());
-    auto flatSharedEnc = SwizzledSharedEncodingAttr::get(
-        srcTy.getContext(), dstEnc.getVec(), 1, 1, dstEnc.getOrder(),
-        dstEnc.getCTALayout());
-    auto flatTy = MemDescType::get(dstTy.getShape(), dstTy.getElementType(),
-                                   flatSharedEnc, dstTy.getMemorySpace());
 
     // Create regToShared layout for the swizzled and flat encoding
     auto regLayout = triton::gpu::toLinearLayout(srcTy);
 
-    auto sharedSwizz = triton::gpu::toLinearLayout(dstTy);
+    auto sharedSwizz = triton::gpu::toLinearLayout(swizzledTy);
     auto sharedFlat = triton::gpu::toLinearLayout(flatTy);
 
     auto regToSharedSwizzled = regLayout.invertAndCompose(sharedSwizz);
@@ -403,17 +363,17 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
     auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
     Value blockId = b.i32_val(0);
 
-    int numberOfLoads =
-        regToSharedSwizzled.getInDimSize(kRegister) / vecTy.getNumElements();
+    int numberOfLoads = regToSharedSwizzled.getInDimSize(kRegister) / vec;
 
     // For each load compute the difference between the flat and the swizzled
     // linear offsets into shared memory
-    // TODO (alex): this is only correct as long as the lds view is a contigous
+    // TODO (alex): this is only correct as long as the lds view is a contiguous
     // block. So this can break if we slice along the 2 minor dimensions
     SmallVector<Value> swizzledOffsets;
     swizzledOffsets.reserve(numberOfLoads);
+    auto vecVal = b.i32_val(vec);
     for (int i = 0; i < numberOfLoads; i++) {
-      auto regId = b.i32_val(i * vecTy.getNumElements());
+      auto regId = b.i32_val(i * vec);
 
       std::array<std::pair<StringAttr, Value>, 4> indices{{
           {kRegister, regId},
@@ -429,8 +389,7 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
           applyLinearLayout(loc, rewriter, regToSharedFlat, indices)[0].second;
 
       // Normalize the offset by vecTy to obtain the offset in lanes
-      auto laneOffet = b.sdiv(b.sub(swizzledOffset, flatOffset),
-                              b.i32_val(vecTy.getNumElements()));
+      auto laneOffet = b.sdiv(b.sub(swizzledOffset, flatOffset), vecVal);
       swizzledOffsets.push_back(laneOffet);
     }
     return swizzledOffsets;
@@ -447,31 +406,148 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
     return b.trunc(i1_ty, bitMask);
   }
 
-  // For direct-to-lds the order of the shared encoding decides the order we
-  // load elements from global memory. This function returns true if the fastest
-  // dim for the sharedEnc is contiguous for the global ptrs/offsets
-  bool isFastedLoadDimContiguous(Value srcPtrOrOffset,
-                                 MemDescType sharedTy) const {
-    auto fastestDim = triton::gpu::getOrder(sharedTy)[0];
-    AxisInfo *axisInfo = axisAnalysisPass.getAxisInfo(srcPtrOrOffset);
+  SmallVector<Value> zipLoadValues(RewriterBase &rewriter, Location loc,
+                                   unsigned vec, ArrayRef<Value> srcElems,
+                                   Type srcTy, ArrayRef<Value> maskElems,
+                                   ArrayRef<Value> otherElems, Type otherTy,
+                                   ArrayRef<Value> swizzledLaneOffsets) const {
+    TritonLLVMOpBuilder b(loc, rewriter);
+    SmallVector<Value> loadVals;
+    auto structTy = LLVM::LLVMStructType::getLiteral(
+        rewriter.getContext(), ArrayRef<Type>{srcTy, i1_ty, otherTy, i32_ty});
+    for (int i = 0; i < srcElems.size(); i++) {
+      Value packedArr = rewriter.create<LLVM::UndefOp>(loc, structTy);
+      // src
+      packedArr = b.insert_val(packedArr, srcElems[i], 0);
+      // mask
+      auto maskElem = maskElems.empty() ? b.true_val() : maskElems[i];
+      packedArr = b.insert_val(packedArr, maskElem, 1);
+      // other
+      if (!otherElems.empty())
+        packedArr = b.insert_val(packedArr, otherElems[i], 2);
+      // swizzleOffset are per vec so we need to duplicate values vec times
+      auto swizzleOffset = swizzledLaneOffsets.empty()
+                               ? b.i32_val(0)
+                               : swizzledLaneOffsets[i / vec];
+      packedArr = b.insert_val(packedArr, swizzleOffset, 3);
 
-    // This can happen if axis analysis fails (e.g. lit tests).
-    if (axisInfo->getRank() <= fastestDim)
-      return false;
+      loadVals.push_back(packedArr);
+    }
+    return loadVals;
+  }
 
-    return axisInfo->getContiguity(fastestDim) > 1;
+  auto unzipLoadValues(RewriterBase &rewriter, Location loc, int startIdx,
+                       ArrayRef<Value> values, Type srcTy, Type otherTy,
+                       bool hasOther, unsigned vec) const {
+    TritonLLVMOpBuilder b(loc, rewriter);
+    auto structElem = values[startIdx];
+    Value offsetElem = b.extract_val(srcTy, structElem, 0);
+    Value maskElem = b.extract_val(i1_ty, structElem, 1);
+    // Gather other elements
+    SmallVector<Value> otherElems;
+    if (hasOther) {
+      for (int i = 0; i < vec; i++) {
+        otherElems.push_back(b.extract_val(otherTy, values[startIdx + i], 2));
+      }
+    }
+
+    Value swizzleLaneOffset = b.extract_val(i32_ty, structElem, 3);
+
+    return std::make_tuple(offsetElem, maskElem, std::move(otherElems),
+                           swizzleLaneOffset);
+  }
+
+  void applySwizzling(RewriterBase &rewriter, Location loc, Value &srcOrOffset,
+                      Value &mask, Value laneId,
+                      Value swizzleLaneOffset) const {
+    TritonLLVMOpBuilder b(loc, rewriter);
+    // laneId + swizzleOffset will always stay inside the warp [0,
+    // threadsPerWarp) because we only swizzle inside a warp
+    Value swizzledLaneId = b.add(laneId, swizzleLaneOffset);
+    // Shuffle based on swizzleLaneId to apply the swizzling
+    srcOrOffset =
+        targetInfo.shuffleIdx(rewriter, loc, srcOrOffset, swizzledLaneId);
+
+    if (mask) {
+      mask = shuffleMask(rewriter, b, loc, targetInfo, swizzledLaneId, mask);
+    }
+  }
+
+  void lowerDirectToLDSLoad(
+      RewriterBase &rewriter, Location loc, RankedTensorType srcTy,
+      MemDescType dstTy, SmallVector<Value> loadVals, Value llDst,
+      Type resElemTy, unsigned vec,
+      std::function<SmallVector<Value>(RewriterBase &, Location,
+                                       ArrayRef<Value>, Value, int, VectorType)>
+          lowerInst) const {
+    TritonLLVMOpBuilder b(loc, rewriter);
+    auto *ctx = rewriter.getContext();
+
+    // Build src to shared layout and remove broadcasted registers
+    auto srcLayout = triton::gpu::toLinearLayout(srcTy);
+    auto removeBroadcastSrc = actionRemoveBroadcastedRegs(srcLayout);
+    srcLayout = removeBroadcastSrc.apply(srcLayout);
+    loadVals = removeBroadcastSrc.apply(loadVals);
+
+    LinearLayout sharedLayout;
+    if (auto paddedEnc = dyn_cast<triton::gpu::PaddedSharedEncodingAttr>(
+            dstTy.getEncoding())) {
+      sharedLayout = paddedEnc.getLinearComponent();
+    } else {
+      sharedLayout = triton::gpu::toLinearLayout(dstTy);
+    }
+    auto cvt = srcLayout.invertAndCompose(sharedLayout);
+    cvt = cvt.sublayout(
+        {str_attr("register"), str_attr("lane"), str_attr("warp")},
+        {str_attr("offset")});
+
+    auto smemObj =
+        LLVM::getSharedMemoryObjectFromStruct(loc, llDst, resElemTy, rewriter);
+    auto affineOffset = smemObj.getShmemOffset(loc, rewriter, dstTy);
+    auto maskSpanAffineOffset = SharedMemoryObject::getMaskSpanOffsets(dstTy);
+    auto [_, warpId] = getLaneAndWarpId(rewriter, loc);
+    auto calcPaddedOffset = [&](Value smemOffset) {
+      TritonLLVMOpBuilder b(loc, rewriter);
+      auto bitwidth = dstTy.getElementTypeBitWidth();
+      if (auto paddedEnc = dyn_cast<triton::gpu::PaddedSharedEncodingAttr>(
+              dstTy.getEncoding())) {
+        // Apply the offset needed for padding.
+        Value padOffset = emitPadding(loc, rewriter, paddedEnc, bitwidth,
+                                      smemOffset, /*offsetInBytes=*/true);
+        smemOffset = b.add(smemOffset, padOffset);
+      }
+      return smemOffset;
+    };
+    // We pass laneId==0 because GFX9 requires a scalar base pointer into LDS
+    lowerLdSt(loc, ctx, cvt, loadVals, resElemTy, smemObj.getBase(),
+              calcPaddedOffset, affineOffset, maskSpanAffineOffset,
+              b.i32_val(0), warpId, rewriter, targetInfo, vec, lowerInst);
+  }
+
+  void emitOtherStore(RewriterBase &rewriter, Location loc,
+                      const LLVMTypeConverter *typeConverter, VectorType vecTy,
+                      Value mask, ArrayRef<Value> otherElems, Value shmemAddr,
+                      Value laneId, bool hasSwizzling,
+                      Value swizzleLaneOffset) const {
+    TritonLLVMOpBuilder b(loc, rewriter);
+    Value storeVal = packElementRangeIntoVector(rewriter, typeConverter, loc,
+                                                vecTy, otherElems, 0);
+    Type ptrTy = shmemAddr.getType();
+    Value ldsAddr = b.gep(ptrTy, vecTy, shmemAddr, laneId);
+    if (hasSwizzling)
+      ldsAddr = b.gep(ptrTy, vecTy, ldsAddr, swizzleLaneOffset);
+    llStore(rewriter, loc, ldsAddr, storeVal, b.icmp_ne(mask, b.true_val()),
+            CacheModifier::NONE, /*forceNoAliasAsyncLoads=*/true);
   }
 };
 
 struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
                           public LoadStoreConversionBase {
-  using ConvertOpToLLVMPattern<triton::LoadOp>::ConvertOpToLLVMPattern;
-
   LoadOpConversion(LLVMTypeConverter &converter,
                    const AMD::TargetInfo &targetInfo,
                    ModuleAxisInfoAnalysis &axisAnalysisPass,
                    PatternBenefit benefit)
-      : ConvertOpToLLVMPattern<triton::LoadOp>(converter, benefit),
+      : ConvertOpToLLVMPattern(converter, benefit),
         LoadStoreConversionBase(targetInfo, axisAnalysisPass) {}
 
   LogicalResult
@@ -479,7 +555,6 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
                   ConversionPatternRewriter &rewriter) const override {
     auto loc = op->getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
-
     // original values
     Value ptr = op.getPtr();
     Value mask = op.getMask();
@@ -562,15 +637,11 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
 struct BufferLoadOpConversion
     : public ConvertOpToLLVMPattern<triton::amdgpu::BufferLoadOp>,
       public LoadStoreConversionBase {
-  using ConvertOpToLLVMPattern<
-      triton::amdgpu::BufferLoadOp>::ConvertOpToLLVMPattern;
-
   BufferLoadOpConversion(LLVMTypeConverter &converter,
                          const AMD::TargetInfo &targetInfo,
                          ModuleAxisInfoAnalysis &axisAnalysisPass,
                          PatternBenefit benefit)
-      : ConvertOpToLLVMPattern<triton::amdgpu::BufferLoadOp>(converter,
-                                                             benefit),
+      : ConvertOpToLLVMPattern(converter, benefit),
         LoadStoreConversionBase(targetInfo, axisAnalysisPass) {}
 
   LogicalResult
@@ -677,7 +748,6 @@ struct BufferLoadToLocalOpConversion
 
     RankedTensorType ptrType =
         cast<RankedTensorType>(getPointerTypeWithShape(ptr, offset));
-    unsigned numElems = getTotalElemsPerThread(ptrType);
 
     // We can load N elements at a time if:
     //  1. Every group of N source pointers are contiguous.  For example, if
@@ -690,92 +760,104 @@ struct BufferLoadToLocalOpConversion
         getMaskElemsAndUpdateVeclen(rewriter, loc, llMask, mask, vec);
 
     SmallVector<Value> offsetElems = unpackLLElements(loc, llOffset, rewriter);
-    assert(offsetElems.size() == numElems);
-
     SmallVector<Value> otherElems;
     if (llOther)
       otherElems = unpackLLElements(loc, llOther, rewriter);
 
     auto dstTy = op.getDest().getType();
-    auto sharedEnc = cast<SwizzledSharedEncodingAttr>(dstTy.getEncoding());
     auto resElemTy = getTypeConverter()->convertType(dstTy.getElementType());
+    auto dstEnc = dstTy.getEncoding();
 
-    bool hasSwizzling = sharedEnc.getMaxPhase() != 1;
+    // For padded encodings restrict vec by the min interval
+    if (auto padEnc = dyn_cast<PaddedSharedEncodingAttr>(dstEnc)) {
+      vec = std::min(vec, padEnc.getMinInterval());
+    }
+
+    auto maybeSwizzledEnc = dyn_cast<SwizzledSharedEncodingAttr>(dstEnc);
+    bool hasSwizzling = maybeSwizzledEnc && maybeSwizzledEnc.getMaxPhase() != 1;
     if (failed(canWriteCoalesced(rewriter, op, ptrType, dstTy, vec,
                                  hasSwizzling))) {
       return failure();
     }
 
-    auto [ldsWarpStartAddrs, vecTy] = emitWarpStartSharedAddresses(
-        rewriter, op, ptrType, dstTy, hasSwizzling, resElemTy, llDst);
-    assert(vecTy.getNumElements() == vec);
-
+    // For swizzled layouts we need to use the non swizzled layout to compute
+    // the LDS addresses since we gather into LDS
+    auto flatDstTy = dstTy;
     SmallVector<Value> swizzledLaneOffsets;
+
     if (hasSwizzling) {
+      // TODO (alex): this is only correct as long as the lds view is a
+      // contiguous block. So this can break if we slice along the 2 minor
+      // dimensions.
+      auto flatSharedEnc = SwizzledSharedEncodingAttr::get(
+          op->getContext(), maybeSwizzledEnc.getVec(), 1, 1,
+          maybeSwizzledEnc.getOrder(), maybeSwizzledEnc.getCTALayout());
+      flatDstTy = MemDescType::get(dstTy.getShape(), dstTy.getElementType(),
+                                   flatSharedEnc, dstTy.getMemorySpace());
       swizzledLaneOffsets = emitSwizzledLaneOffsets(
-          rewriter, op, ptrType, dstTy, hasSwizzling, llDst, resElemTy, vecTy);
-      assert(ldsWarpStartAddrs.size() == swizzledLaneOffsets.size());
+          rewriter, op, ptrType, dstTy, flatDstTy, llDst, resElemTy, vec);
     }
 
-    Value laneId = getLaneId(rewriter, loc);
-    int vecBytes =
-        (vecTy.getNumElements() * vecTy.getElementTypeBitWidth()) / 8;
-    assert(llvm::isPowerOf2_32(vecBytes));
-    Value vecBytesVal = b.i32_val(vecBytes);
+    auto offsetTy = offsetElems[0].getType();
+    bool hasOther = !otherElems.empty();
+    auto otherTy = hasOther ? otherElems[0].getType() : i1_ty;
+    // Zip buffer_offset, mask, other, swizzleOffsets for lowerLdSt
+    auto loadVals =
+        zipLoadValues(rewriter, loc, vec, offsetElems, offsetTy, maskElems,
+                      otherElems, otherTy, swizzledLaneOffsets);
 
     // Create the resource descriptor and then emit the buffer_loads to lds
     // based on the collected shared addresses and vector size
     Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr, llStride);
 
-    for (int i = 0; i < ldsWarpStartAddrs.size(); i++) {
-      auto srcIdx = i * vec;
-      auto offsetIn = offsetElems[srcIdx];
-      Value pred = mask ? maskElems[srcIdx] : b.true_val();
+    Value threadPred = emitRedundantThreadPredicate(
+        getFreeVariableMasks(ptrType), rewriter, loc, targetInfo);
 
-      if (hasSwizzling) {
-        // Apply swizzling to the src offsets
-        auto swizzleLaneOffset = swizzledLaneOffsets[i];
-        // laneId + swizzleOffset will always stay inside the warp [0,
-        // threadsPerWarp) because we only swizzle inside a warp
-        Value swizzledLaneId = b.add(laneId, swizzleLaneOffset);
-        if (isFastedLoadDimContiguous(offset, cast<MemDescType>(dstTy))) {
-          // Because rows are contiguous and we only swizzle inside rows by
-          // swapping elements between lanes we can add laneOffset * vecSize to
-          // the offset to apply the swizzling
-          offsetIn = b.add(offsetIn, b.mul(swizzleLaneOffset,
-                                           b.i32_val(vecTy.getNumElements())));
-        } else {
-          // If rows are not contiguous in memory we need to shuffle the
-          // pointers to apply the swizzling to the src pointers
-          offsetIn =
-              targetInfo.shuffleIdx(rewriter, loc, offsetIn, swizzledLaneId);
-        }
+    auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
+    auto emitBufferLoadLds =
+        [this, &op, &b, &bufferEmitter, &rsrcDesc, laneId = laneId, threadPred,
+         offsetTy, otherTy, hasOther,
+         hasSwizzling](RewriterBase &rewriter, Location loc,
+                       ArrayRef<Value> loadVals, Value shmemAddr, int startIdx,
+                       VectorType vecTy) -> SmallVector<Value> {
+      auto [offsetElem, maskElem, otherElems, swizzleLaneOffset] =
+          unzipLoadValues(rewriter, loc, startIdx, loadVals, offsetTy, otherTy,
+                          hasOther, vecTy.getNumElements());
+      int vecBits = vecTy.getNumElements() * vecTy.getElementTypeBitWidth();
+      assert(targetInfo.supportsDirectToLdsLoadBitWidth(vecBits));
+      Value vecBytesVal = b.i32_val(vecBits / 8);
 
-        if (mask) {
-          pred =
-              shuffleMask(rewriter, b, loc, targetInfo, swizzledLaneId, pred);
-        }
-      }
+      Value maybeSwizzledMaskElem = maskElem;
+      if (hasSwizzling)
+        applySwizzling(rewriter, loc, offsetElem, maybeSwizzledMaskElem, laneId,
+                       swizzleLaneOffset);
+
+      // If other=0.0 we remove other in canonicalizePointers and we can use out
+      // of bounds to store 0 to LDS. So if we have other values we need to
+      // predicate to not overwrite the other stores
+      Value cond =
+          hasOther ? b.and_(threadPred, maybeSwizzledMaskElem) : threadPred;
+
+      auto [loadBlock, afterLoadBlock] = emitBranch(rewriter, loc, threadPred);
 
       auto bufferLoadToLds = bufferEmitter.emitLoadToLds(
-          vecTy, vecBytesVal, rsrcDesc, offsetIn, ldsWarpStartAddrs[i], pred,
-          op.getCache());
+          vecTy, vecBytesVal, rsrcDesc, offsetElem, shmemAddr,
+          hasOther ? b.true_val() : maybeSwizzledMaskElem, op.getCache());
       AMD::addAsyncCopyAliasScope(bufferLoadToLds);
-      if (!otherElems.empty()) {
-        Value storeVal = packElementRangeIntoVector(
-            rewriter, this->getTypeConverter(), loc, vecTy, otherElems, srcIdx);
-        Type ptrTy = ldsWarpStartAddrs[i].getType();
 
-        // otherDstPtr = warpStartAddr + (laneId + [swizzleLaneOffset]) * vecTy
-        Value ldsAddr = b.gep(ptrTy, vecTy, ldsWarpStartAddrs[i], laneId);
-        if (hasSwizzling)
-          ldsAddr = b.gep(ptrTy, vecTy, ldsAddr, swizzledLaneOffsets[i]);
-
-        llStore(rewriter, loc, ldsAddr, storeVal,
-                b.icmp_ne(maskElems[srcIdx], b.true_val()), op.getCache(),
-                /*forceNoAliasAsyncLoads=*/true);
+      if (hasOther) {
+        emitOtherStore(rewriter, loc, this->getTypeConverter(), vecTy, maskElem,
+                       otherElems, shmemAddr, laneId, hasSwizzling,
+                       swizzleLaneOffset);
       }
-    }
+
+      rewriter.setInsertionPointToStart(afterLoadBlock);
+
+      return {};
+    };
+
+    lowerDirectToLDSLoad(rewriter, loc, ptrType, flatDstTy, loadVals, llDst,
+                         resElemTy, vec, emitBufferLoadLds);
 
     // Drop the result token.
     Value zero = rewriter.create<LLVM::ConstantOp>(
@@ -799,25 +881,14 @@ struct AsyncCopyGlobalToLocalOpConversion
   LogicalResult
   matchAndRewrite(triton::gpu::AsyncCopyGlobalToLocalOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-
     auto loc = op.getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
 
     auto srcTy = op.getSrc().getType();
-    auto srcEncoding = srcTy.getEncoding();
-
-    if (!isa<BlockedEncodingAttr, SliceEncodingAttr>(srcEncoding))
-      return rewriter.notifyMatchFailure(
-          op, "requires Blocked or Slice encoding for src");
-    if (srcTy.getShape().size() != 2)
-      return rewriter.notifyMatchFailure(op, "only supports 2d tensors");
 
     auto dstTy = op.getResult().getType();
-    auto sharedEnc = cast<SwizzledSharedEncodingAttr>(dstTy.getEncoding());
+    auto dstEnc = dstTy.getEncoding();
     auto resElemTy = getTypeConverter()->convertType(dstTy.getElementType());
-
-    Value llSrc = adaptor.getSrc();
-    auto srcElems = unpackLLElements(loc, llSrc, rewriter);
     Value llDst = adaptor.getResult();
 
     // We can load N elements at a time if:
@@ -826,120 +897,95 @@ struct AsyncCopyGlobalToLocalOpConversion
     //  2. The mask (if present) has "alignment" N, meaning that each group of N
     //     mask bits are the same.  For example if N=2, the mask must be
     //     [x, x, y, y, ...].
-    unsigned maxVec = getVectorSize(op.getSrc(), axisAnalysisPass);
+    unsigned vec = getVectorSize(op.getSrc(), axisAnalysisPass);
     auto maskElements = getMaskElemsAndUpdateVeclen(
-        rewriter, loc, adaptor.getMask(), op.getMask(), maxVec);
+        rewriter, loc, adaptor.getMask(), op.getMask(), vec);
 
-    bool hasSwizzling = sharedEnc.getMaxPhase() != 1;
-    if (failed(canWriteCoalesced(rewriter, op, srcTy, dstTy, maxVec,
-                                 hasSwizzling))) {
+    auto srcElems = unpackLLElements(loc, adaptor.getSrc(), rewriter);
+    SmallVector<Value> otherElems;
+    if (op.getOther())
+      otherElems = unpackLLElements(loc, adaptor.getOther(), rewriter);
+
+    // For padded encodings restrict vec by the min interval
+    if (auto padEnc = dyn_cast<PaddedSharedEncodingAttr>(dstEnc)) {
+      vec = std::min(vec, padEnc.getMinInterval());
+    }
+
+    auto maybeSwizzledEnc = dyn_cast<SwizzledSharedEncodingAttr>(dstEnc);
+    bool hasSwizzling = maybeSwizzledEnc && maybeSwizzledEnc.getMaxPhase() != 1;
+    if (failed(
+            canWriteCoalesced(rewriter, op, srcTy, dstTy, vec, hasSwizzling))) {
       return failure();
     }
 
-    Value llMask = adaptor.getMask();
-    SmallVector<Value> maskElems;
-    if (llMask) {
-      maskElems = unpackLLElements(loc, llMask, rewriter);
-      assert(srcElems.size() == maskElems.size());
-    }
-
-    SmallVector<Value> otherElems;
-    if (op.getOther()) {
-      otherElems = unpackLLElements(loc, adaptor.getOther(), rewriter);
-      assert(srcElems.size() == otherElems.size());
-    }
-
-    auto [ldsWarpStartAddrs, vecTy] = emitWarpStartSharedAddresses(
-        rewriter, op, srcTy, dstTy, hasSwizzling, resElemTy, llDst);
-    assert(vecTy.getNumElements() == maxVec);
-
+    // For swizzled layouts we need to use the non swizzled layout to compute
+    // the LDS addresses since we gather into LDS
+    auto flatDstTy = dstTy;
     SmallVector<Value> swizzledLaneOffsets;
     if (hasSwizzling) {
+      auto flatSharedEnc = SwizzledSharedEncodingAttr::get(
+          op->getContext(), maybeSwizzledEnc.getVec(), 1, 1,
+          maybeSwizzledEnc.getOrder(), maybeSwizzledEnc.getCTALayout());
+      flatDstTy = MemDescType::get(dstTy.getShape(), dstTy.getElementType(),
+                                   flatSharedEnc, dstTy.getMemorySpace());
       swizzledLaneOffsets = emitSwizzledLaneOffsets(
-          rewriter, op, srcTy, dstTy, hasSwizzling, llDst, resElemTy, vecTy);
-      assert(ldsWarpStartAddrs.size() == swizzledLaneOffsets.size());
+          rewriter, op, srcTy, dstTy, flatDstTy, llDst, resElemTy, vec);
     }
 
-    Value laneId = getLaneId(rewriter, loc);
-    int vecBytes =
-        (vecTy.getNumElements() * vecTy.getElementTypeBitWidth()) / 8;
-    assert(llvm::isPowerOf2_32(vecBytes));
-    Value vecBytesVal = b.i32_val(vecBytes);
-    int32_t cacheModifiers =
-        mlir::LLVM::AMD::getCtrlBitsForCacheModifierOnTarget(
-            op.getCache(), /*isLoad=*/true, targetInfo);
+    Type srcPtrTy = srcElems[0].getType();
+    bool hasOther = !otherElems.empty();
+    Type otherTy = hasOther ? otherElems[0].getType() : i1_ty;
+    // Zip buffer_offset, mask, other, swizzleOffsets for lowerLdSt
+    SmallVector<Value> loadVals =
+        zipLoadValues(rewriter, loc, vec, srcElems, srcPtrTy, maskElements,
+                      otherElems, otherTy, swizzledLaneOffsets);
 
-    // Emit the load to lds based on the collected shared addresses and vector
-    // size
-    for (int i = 0; i < ldsWarpStartAddrs.size(); i++) {
-      auto srcIdx = i * maxVec;
-      Value srcPtr = srcElems[srcIdx];
-      Value pred = maskElements.empty() ? b.true_val() : maskElems[srcIdx];
+    Value threadPred = emitRedundantThreadPredicate(getFreeVariableMasks(srcTy),
+                                                    rewriter, loc, targetInfo);
 
-      // Apply swizzling to the src pointers
-      if (hasSwizzling) {
-        // laneId + laneOffset will always stay inside the warp [0,
-        // threadsPerWarp) because we only swizzle inside a warp
-        Value swizzledLaneId =
-            b.add(getLaneId(rewriter, loc), swizzledLaneOffsets[i]);
+    auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
+    auto emitGlobalLoadLds =
+        [this, &op, &b, laneId = laneId, threadPred, srcPtrTy, otherTy,
+         hasOther, hasSwizzling](RewriterBase &rewriter, Location loc,
+                                 ArrayRef<Value> loadValues, Value shmemAddr,
+                                 int startIdx,
+                                 VectorType vecTy) -> SmallVector<Value> {
+      auto [srcElem, maskElem, otherElems, swizzleLaneOffset] =
+          unzipLoadValues(rewriter, loc, startIdx, loadValues, srcPtrTy,
+                          otherTy, hasOther, vecTy.getNumElements());
+      int vecBits = vecTy.getNumElements() * vecTy.getElementTypeBitWidth();
+      assert(targetInfo.supportsDirectToLdsLoadBitWidth(vecBits));
+      Value maybeSwizzledMaskElem = maskElem;
 
-        if (isFastedLoadDimContiguous(op.getSrc(), cast<MemDescType>(dstTy))) {
-          // Because rows are contiguous and we only swizzle inside rows by
-          // swapping elements between lanes we can move the vecTy typed src
-          // pointer by laneOffset elements to apply the swizzling.
-          srcPtr =
-              b.gep(srcPtr.getType(), vecTy, srcPtr, swizzledLaneOffsets[i]);
-        } else {
-          // If rows are not contiguous in memory we need to shuffle the
-          // pointers to apply the swizzling to the src pointers
-          srcPtr = targetInfo.shuffleIdx(rewriter, loc, srcPtr, swizzledLaneId);
-        }
-        if (!maskElements.empty()) {
-          pred =
-              shuffleMask(rewriter, b, loc, targetInfo, swizzledLaneId, pred);
-        }
-      }
+      if (hasSwizzling)
+        applySwizzling(rewriter, loc, srcElem, maybeSwizzledMaskElem, laneId,
+                       swizzleLaneOffset);
 
-      if (maskElems.empty()) {
-        auto globalLoadLdsOp = rewriter.create<ROCDL::GlobalLoadLDSOp>(
-            loc,
-            /*globalPtr=*/srcPtr, /*ldsPtr=*/ldsWarpStartAddrs[i],
-            /*size=*/vecBytes, /*offset=*/0,
-            /*aux=*/cacheModifiers, /*alias_scopes=*/nullptr,
-            /*noalias_scopes=*/nullptr, /*tbaa=*/nullptr);
-        AMD::addAsyncCopyAliasScope(globalLoadLdsOp);
-        continue;
-      }
+      // Predicate load based on threadPred && swizzledMask
+      auto cond = b.and_(threadPred, maybeSwizzledMaskElem);
+      auto [loadBlock, afterLoadBlock] = emitBranch(rewriter, loc, cond);
 
-      Block *currentBlock = rewriter.getInsertionBlock();
-      Block *afterLoad =
-          rewriter.splitBlock(currentBlock, rewriter.getInsertionPoint());
-      Block *loadBlock = rewriter.createBlock(afterLoad);
-      rewriter.setInsertionPointToEnd(currentBlock);
-      rewriter.create<LLVM::CondBrOp>(loc, pred, loadBlock, afterLoad);
-      rewriter.setInsertionPointToStart(loadBlock);
+      int32_t cacheModifiers =
+          mlir::LLVM::AMD::getCtrlBitsForCacheModifierOnTarget(
+              op.getCache(), /*isLoad=*/true, targetInfo);
       auto globalLoadLdsOp = rewriter.create<ROCDL::GlobalLoadLDSOp>(
-          loc, srcPtr, ldsWarpStartAddrs[i], vecBytes,
+          loc, srcElem, shmemAddr, vecBits / 8,
           /*offset=*/0, cacheModifiers, nullptr, nullptr, nullptr);
       AMD::addAsyncCopyAliasScope(globalLoadLdsOp);
 
-      rewriter.create<LLVM::BrOp>(loc, afterLoad);
-      rewriter.setInsertionPointToStart(afterLoad);
-      if (!otherElems.empty()) {
-        Value storeVal = packElementRangeIntoVector(
-            rewriter, this->getTypeConverter(), loc, vecTy, otherElems, srcIdx);
-        Type ptrTy = ldsWarpStartAddrs[i].getType();
+      rewriter.setInsertionPointToStart(afterLoadBlock);
 
-        // otherDstPtr = warpStartAddr + (laneId + [swizzleLaneOffset]) * vecTy
-        Value ldsAddr = b.gep(ptrTy, vecTy, ldsWarpStartAddrs[i], laneId);
-        if (hasSwizzling)
-          ldsAddr = b.gep(ptrTy, vecTy, ldsAddr, swizzledLaneOffsets[i]);
-
-        llStore(rewriter, loc, ldsAddr, storeVal,
-                b.icmp_ne(maskElems[srcIdx], b.true_val()), op.getCache(),
-                /*forceNoAliasAsyncLoads=*/true);
+      if (hasOther) {
+        emitOtherStore(rewriter, loc, this->getTypeConverter(), vecTy, maskElem,
+                       otherElems, shmemAddr, laneId, hasSwizzling,
+                       swizzleLaneOffset);
       }
-    }
+
+      return {};
+    };
+
+    lowerDirectToLDSLoad(rewriter, loc, srcTy, flatDstTy, loadVals, llDst,
+                         resElemTy, vec, emitGlobalLoadLds);
 
     // Drop the result token.
     Value zero = rewriter.create<LLVM::ConstantOp>(
@@ -950,15 +996,221 @@ struct AsyncCopyGlobalToLocalOpConversion
   }
 };
 
+struct AsyncTDMCopyGlobalToLocalOpConversion
+    : public ConvertOpToLLVMPattern<
+          triton::amdgpu::AsyncTDMCopyGlobalToLocalOp>,
+      public LoadStoreConversionBase {
+  AsyncTDMCopyGlobalToLocalOpConversion(
+      LLVMTypeConverter &converter, const AMD::TargetInfo &targetInfo,
+      ModuleAxisInfoAnalysis &axisAnalysisPass, PatternBenefit benefit)
+      : ConvertOpToLLVMPattern(converter, benefit),
+        LoadStoreConversionBase(targetInfo, axisAnalysisPass) {}
+
+  std::pair<Value, Value> createTDMDescriptors(
+      RewriterBase &rewriter, Location loc,
+      const LLVMTypeConverter *typeConverter, int64_t elementSizeInBytes,
+      ArrayRef<Value> tensorShape, ArrayRef<int64_t> blockShape,
+      ArrayRef<Value> tensorStride, Value srcPtr, Value dstPtr, Value pred,
+      Value multicastMask, unsigned padIntervalInDwords,
+      unsigned padAmountInDwords) const {
+    assert(tensorShape.size() == 2 && tensorStride.size() == 2 &&
+           blockShape.size() == 2);
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+
+    Value ldsAddr = b.ptrtoint(i32_ty, dstPtr);
+    Value globalAddr = b.ptrtoint(i64_ty, srcPtr);
+
+    // group0 (128 bits / 4 dwords) effective bit encoding:
+    // [1:0]:     pred
+    // [63:32]:   lds address
+    // [120:64]:  global address
+    // [127:126]: type - currently always set to 0x2
+    SmallVector<Value, 4> group0(4, b.i32_val(0));
+    group0[0] = b.zext(i32_ty, pred);
+    group0[1] = ldsAddr;
+    group0[2] = b.trunc(i32_ty, globalAddr);
+    group0[3] = b.trunc(i32_ty, b.lshr(globalAddr, b.i64_val(32)));
+    group0[3] = b.or_(group0[3], b.i32_val(0x80000000));
+
+    VectorType vecTy0 = vec_ty(i32_ty, 4);
+    Value group0Vec = b.undef(vecTy0);
+    for (unsigned ii = 0; ii < 4; ++ii) {
+      Value vecIdx = createIndexAttrConstant(rewriter, loc,
+                                             typeConverter->getIndexType(), ii);
+      group0Vec = b.insert_element(vecTy0, group0Vec, group0[ii], vecIdx);
+    }
+
+    // group1 (256 bits / 8 dwords) effective bit encoding:
+    // [15:0]:    multicast mask
+    // [17:16]:   data size - log2(element size in bytes)
+    // [20]:      enable padding
+    // [24:22]:   pad interval - log2(pad interval in dwords) - 1
+    // [31:25]:   pad amount - pad amount in dwords - 1
+    // [79:48]:   tensor shape dim inner
+    // [111:80]:  tensor shape dim outer
+    // [127:112]: block shape dim inner
+    // [143:128]: block shape dim outer
+    // [207:160]: tensor stride dim outer (we only use 32 bits)
+    SmallVector<Value, 8> group1(8, b.i32_val(0));
+    int32_t dataSize = log2(elementSizeInBytes);
+    group1[0] = multicastMask;
+    group1[0] = b.or_(group1[0], b.i32_val(dataSize << 16));
+    if (padIntervalInDwords > 0 && padAmountInDwords > 0) {
+      assert(llvm::isPowerOf2_32(padIntervalInDwords));
+      int32_t log2PadInterval = log2(padIntervalInDwords);
+      group1[0] = b.or_(group1[0], b.i32_val(1 << 20));
+      group1[0] = b.or_(group1[0], b.i32_val((log2PadInterval - 1) << 22));
+      group1[0] = b.or_(group1[0], b.i32_val((padAmountInDwords - 1) << 25));
+    }
+    group1[1] = b.shl(tensorShape[1], b.i32_val(16));
+    group1[2] = b.lshr(tensorShape[1], b.i32_val(16));
+    group1[2] = b.or_(group1[2], b.shl(tensorShape[0], b.i32_val(16)));
+    group1[3] = b.lshr(tensorShape[0], b.i32_val(16));
+    group1[3] = b.or_(group1[3], b.i32_val(blockShape[1] << 16));
+    group1[4] = b.i32_val(blockShape[0] & 0xFFFF);
+    group1[5] = tensorStride[0];
+
+    VectorType vecTy1 = vec_ty(i32_ty, 8);
+    Value group1Vec = b.undef(vecTy1);
+    for (unsigned ii = 0; ii < 8; ++ii) {
+      Value vecIdx = createIndexAttrConstant(rewriter, loc,
+                                             typeConverter->getIndexType(), ii);
+      group1Vec = b.insert_element(vecTy1, group1Vec, group1[ii], vecIdx);
+    }
+
+    return {group0Vec, group1Vec};
+  }
+
+  LogicalResult
+  matchAndRewrite(triton::amdgpu::AsyncTDMCopyGlobalToLocalOp op,
+                  OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto ctx = rewriter.getContext();
+    auto loc = op.getLoc();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+
+    auto mod = op->getParentOfType<ModuleOp>();
+    auto tensorDescTy = op.getDesc().getType();
+    auto smemTy = op.getResult().getType();
+
+    auto swizzledEnc =
+        llvm::dyn_cast<SwizzledSharedEncodingAttr>(smemTy.getEncoding());
+    if (swizzledEnc && swizzledEnc.getMaxPhase() != 1)
+      return rewriter.notifyMatchFailure(op, "TDM does not support swizzling");
+
+    auto paddedEnc =
+        llvm::dyn_cast<PaddedSharedEncodingAttr>(smemTy.getEncoding());
+    if (!paddedEnc && !swizzledEnc)
+      return rewriter.notifyMatchFailure(
+          op, "Invalid shared memory layout for TDM.");
+
+    Type llvmElemTy = getTypeConverter()->convertType(smemTy.getElementType());
+    auto elementBitWidth = llvmElemTy.getIntOrFloatBitWidth();
+
+    unsigned padInterval = 0;
+    unsigned padAmount = 0;
+    if (paddedEnc) {
+      if (paddedEnc.getIntervals().size() != 1 ||
+          paddedEnc.getPaddings().size() != 1)
+        return rewriter.notifyMatchFailure(
+            op, "NYI: Multiple interval-padding pairs in TDM.");
+      padInterval = paddedEnc.getIntervals()[0];
+      padAmount = paddedEnc.getPaddings()[0];
+    }
+    unsigned dwordSize = 32;
+    auto padIntervalInDwords = padInterval * elementBitWidth / dwordSize;
+    auto padAmountInDwords = padAmount * elementBitWidth / dwordSize;
+    if (padInterval > 0 && padIntervalInDwords < 2)
+      return rewriter.notifyMatchFailure(
+          op, "TDM padding interval must be at least 2 dwords");
+    if (padAmount > 0 && padAmountInDwords < 1)
+      return rewriter.notifyMatchFailure(
+          op, "TDM padding amount must be at least 1 dword");
+
+    // [base, shape0, shape1, stride0, stride1]
+    SmallVector<Value> descriptorFields =
+        unpackLLElements(loc, adaptor.getDesc(), rewriter);
+    if (descriptorFields.size() != 5)
+      return rewriter.notifyMatchFailure(op, "NYI: TDM > 2D cases.");
+
+    Value base = descriptorFields[0];
+    SmallVector<Value> tensorShape{descriptorFields[1], descriptorFields[2]};
+    SmallVector<Value> tensorStride{descriptorFields[3], descriptorFields[4]};
+
+    // Cast strides from i64 to i32
+    tensorStride[0] = b.trunc(i32_ty, tensorStride[0]);
+    tensorStride[1] = b.trunc(i32_ty, tensorStride[1]);
+
+    SmallVector<Value> offset = adaptor.getIndices();
+    SmallVector<int64_t> blockShape =
+        llvm::to_vector(tensorDescTy.getBlockType().getShape());
+    SmallVector<int64_t> blockShapePerCTA = blockShape;
+
+    int numCTAs = TritonGPUDialect::getNumCTAs(mod);
+    Value multicastMask = b.i32_val(0);
+    if (numCTAs > 1) {
+      return rewriter.notifyMatchFailure(op, "NYI: Support multicast.");
+    }
+
+    Type globalPtrTy = ptr_ty(ctx, 1);
+    Type sharedPtrTy = ptr_ty(ctx, 3);
+
+    // For block shape [M, N], each warp will handle shape [M/numWarps, N].
+    auto numWarps = triton::gpu::lookupNumWarps(op);
+    auto warpId = getLaneAndWarpId(rewriter, loc).second;
+
+    int outerBlockShape = blockShapePerCTA[0];
+    int outerBlockShapePerWarp = ceil(outerBlockShape, numWarps);
+    int outerBlockStride = blockShapePerCTA[1];
+
+    // Shift global pointer by offset
+    Value outerOffset = b.mul(b.i32_val(outerBlockShapePerWarp), warpId);
+    offset[0] = b.add(offset[0], outerOffset);
+
+    Value baseOffset = b.add(b.mul(tensorStride[0], offset[0]),
+                             b.mul(tensorStride[1], offset[1]));
+    base = b.gep(globalPtrTy, llvmElemTy, base, baseOffset);
+
+    // Shift shared pointer by offset
+    auto dstMemObj = LLVM::getSharedMemoryObjectFromStruct(
+        loc, adaptor.getResult(), llvmElemTy, rewriter);
+    Value dstBase = dstMemObj.getBase();
+    Value dstOffset = b.mul(b.i32_val(outerBlockStride), outerOffset);
+    if (paddedEnc) {
+      Value padding = emitPadding(loc, rewriter, paddedEnc, elementBitWidth,
+                                  dstOffset, false);
+      dstOffset = b.add(dstOffset, padding);
+    }
+    dstBase = b.gep(sharedPtrTy, llvmElemTy, dstBase, dstOffset);
+
+    // Update tensor shape and block shape based on offset
+    Value zero = b.i32_val(0);
+    tensorShape[0] = b.smax(zero, b.sub(tensorShape[0], offset[0]));
+    tensorShape[1] = b.smax(zero, b.sub(tensorShape[1], offset[1]));
+
+    blockShapePerCTA[0] = outerBlockShapePerWarp;
+
+    auto elementSizeInBytes = elementBitWidth / 8;
+    auto [group0, group1] = createTDMDescriptors(
+        rewriter, loc, getTypeConverter(), elementSizeInBytes, tensorShape,
+        blockShapePerCTA, tensorStride, base, dstBase, op.getPred(),
+        multicastMask, padIntervalInDwords, padAmountInDwords);
+    LLVM::createLLVMIntrinsicCallOp(rewriter, loc,
+                                    "llvm.amdgcn.tensor.load.to.lds.d2", {},
+                                    {group0, group1, b.i32_val(0)});
+
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
                            public LoadStoreConversionBase {
-  using ConvertOpToLLVMPattern<triton::StoreOp>::ConvertOpToLLVMPattern;
-
   StoreOpConversion(LLVMTypeConverter &converter,
                     const AMD::TargetInfo &targetInfo,
                     ModuleAxisInfoAnalysis &axisAnalysisPass,
                     PatternBenefit benefit)
-      : ConvertOpToLLVMPattern<triton::StoreOp>(converter, benefit),
+      : ConvertOpToLLVMPattern(converter, benefit),
         LoadStoreConversionBase(targetInfo, axisAnalysisPass) {}
 
   LogicalResult
@@ -1038,15 +1290,11 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
 struct BufferAtomicRMWOpConversion
     : public ConvertOpToLLVMPattern<triton::amdgpu::BufferAtomicRMWOp>,
       public LoadStoreConversionBase {
-  using ConvertOpToLLVMPattern<
-      triton::amdgpu::BufferAtomicRMWOp>::ConvertOpToLLVMPattern;
-
   BufferAtomicRMWOpConversion(LLVMTypeConverter &converter,
                               const AMD::TargetInfo &targetInfo,
                               ModuleAxisInfoAnalysis &axisAnalysisPass,
                               PatternBenefit benefit)
-      : ConvertOpToLLVMPattern<triton::amdgpu::BufferAtomicRMWOp>(converter,
-                                                                  benefit),
+      : ConvertOpToLLVMPattern(converter, benefit),
         LoadStoreConversionBase(targetInfo, axisAnalysisPass) {}
 
   LogicalResult
@@ -1176,15 +1424,11 @@ struct BufferAtomicRMWOpConversion
 struct BufferAtomicCASOpConversion
     : public ConvertOpToLLVMPattern<triton::amdgpu::BufferAtomicCASOp>,
       public LoadStoreConversionBase {
-  using ConvertOpToLLVMPattern<
-      triton::amdgpu::BufferAtomicCASOp>::ConvertOpToLLVMPattern;
-
   BufferAtomicCASOpConversion(LLVMTypeConverter &converter,
                               const AMD::TargetInfo &targetInfo,
                               ModuleAxisInfoAnalysis &axisAnalysisPass,
                               PatternBenefit benefit)
-      : ConvertOpToLLVMPattern<triton::amdgpu::BufferAtomicCASOp>(converter,
-                                                                  benefit),
+      : ConvertOpToLLVMPattern(converter, benefit),
         LoadStoreConversionBase(targetInfo, axisAnalysisPass) {}
 
   LogicalResult
@@ -1290,15 +1534,11 @@ struct BufferAtomicCASOpConversion
 struct BufferStoreOpConversion
     : public ConvertOpToLLVMPattern<triton::amdgpu::BufferStoreOp>,
       public LoadStoreConversionBase {
-  using ConvertOpToLLVMPattern<
-      triton::amdgpu::BufferStoreOp>::ConvertOpToLLVMPattern;
-
   BufferStoreOpConversion(LLVMTypeConverter &converter,
                           const AMD::TargetInfo &targetInfo,
                           ModuleAxisInfoAnalysis &axisAnalysisPass,
                           PatternBenefit benefit)
-      : ConvertOpToLLVMPattern<triton::amdgpu::BufferStoreOp>(converter,
-                                                              benefit),
+      : ConvertOpToLLVMPattern(converter, benefit),
         LoadStoreConversionBase(targetInfo, axisAnalysisPass) {}
 
   LogicalResult
@@ -1371,13 +1611,11 @@ struct BufferStoreOpConversion
 struct AtomicCASOpConversion
     : public ConvertOpToLLVMPattern<triton::AtomicCASOp>,
       public LoadStoreConversionBase {
-  using ConvertOpToLLVMPattern<triton::AtomicCASOp>::ConvertOpToLLVMPattern;
-
   AtomicCASOpConversion(LLVMTypeConverter &converter,
                         const AMD::TargetInfo &targetInfo,
                         ModuleAxisInfoAnalysis &axisAnalysisPass,
                         PatternBenefit benefit)
-      : ConvertOpToLLVMPattern<triton::AtomicCASOp>(converter, benefit),
+      : ConvertOpToLLVMPattern(converter, benefit),
         LoadStoreConversionBase(targetInfo, axisAnalysisPass) {}
 
   LogicalResult
@@ -1415,33 +1653,16 @@ struct AtomicCASOpConversion
                  : valueTy;
     auto valueElemNBits = valueElemTy.getIntOrFloatBitWidth();
     auto elemsPerThread = getTotalElemsPerThread(op.getVal().getType());
-    // vec = 1 for scalar
-    auto vec = getVectorSize(op.getPtr(), axisAnalysisPass);
-    // tensor
-    if (tensorTy) {
-      auto valTy = cast<RankedTensorType>(op.getVal().getType());
-      vec = std::min<unsigned>(vec, valTy.getElementType().isF16() ? 2 : 1);
-    }
-
-    auto vecTy = vec_ty(valueElemTy, vec);
     SmallVector<Value> resultVals(elemsPerThread);
 
     // atomic ops
-    for (size_t i = 0; i < elemsPerThread; i += vec) {
-      Value casVal = b.undef(vecTy);
-      for (int ii = 0; ii < vec; ++ii) {
-        Value iiVal = createIndexAttrConstant(
-            rewriter, loc, getTypeConverter()->getIndexType(), ii);
-        casVal = b.insert_element(vecTy, casVal, valElements[i + ii], iiVal);
-      }
-
-      Value casPtr = ptrElements[i];
+    for (size_t i = 0; i < elemsPerThread; i += 1) {
+      Value casVal = valElements[i];
       Value casCmp = cmpElements[i];
-      casVal = valElements[i];
-
+      Value casPtr = ptrElements[i];
       // use op
       if (tensorTy) { // for tensor
-        auto retType = vec == 1 ? valueElemTy : vecTy;
+        auto retType = valueElemTy;
         // TODO: USE ATOMIC CAS OP on Tensor
         auto successOrdering = *atomicMemOrdering;
         auto failureOrdering = LLVM::AtomicOrdering::monotonic;
@@ -1451,12 +1672,7 @@ struct AtomicCASOpConversion
 
         // Extract the new_loaded value from the pair.
         Value ret = b.extract_val(valueElemTy, cmpxchg, i);
-
-        for (int ii = 0; ii < vec; ++ii) {
-          resultVals[i + ii] =
-              vec == 1 ? ret
-                       : b.extract_element(valueElemTy, ret, b.i32_val(ii));
-        }
+        resultVals[i] = ret;
       } else { // for scalar
         // Build blocks to bypass the atomic instruction for ~rmwMask.
         auto *curBlock = rewriter.getInsertionBlock();
@@ -1533,13 +1749,11 @@ bool supportsGlobalAtomicF16PackedAndDpp(ISAFamily isaFamily) {
 struct AtomicRMWOpConversion
     : public ConvertOpToLLVMPattern<triton::AtomicRMWOp>,
       public LoadStoreConversionBase {
-  using ConvertOpToLLVMPattern<triton::AtomicRMWOp>::ConvertOpToLLVMPattern;
-
   AtomicRMWOpConversion(LLVMTypeConverter &converter,
                         const AMD::TargetInfo &targetInfo,
                         ModuleAxisInfoAnalysis &axisAnalysisPass,
                         PatternBenefit benefit)
-      : ConvertOpToLLVMPattern<triton::AtomicRMWOp>(converter, benefit),
+      : ConvertOpToLLVMPattern(converter, benefit),
         LoadStoreConversionBase(targetInfo, axisAnalysisPass) {}
 
   LogicalResult
@@ -1770,9 +1984,27 @@ private:
   const AMD::TargetInfo &targetInfo;
 };
 
+struct AsyncTDMWaitConversion
+    : public ConvertOpToLLVMPattern<triton::amdgpu::AsyncTDMWait> {
+  AsyncTDMWaitConversion(LLVMTypeConverter &converter, PatternBenefit benefit)
+      : ConvertOpToLLVMPattern(converter, benefit) {}
+
+  LogicalResult
+  matchAndRewrite(triton::amdgpu::AsyncTDMWait op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto loc = op.getLoc();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    LLVM::createLLVMIntrinsicCallOp(rewriter, loc,
+                                    "llvm.amdgcn.s.wait.tensorcnt", {},
+                                    {b.i16_val(op.getNum())});
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 struct AsyncCommitGroupOpConversion
     : public ConvertOpToLLVMPattern<AsyncCommitGroupOp> {
-  using ConvertOpToLLVMPattern<AsyncCommitGroupOp>::ConvertOpToLLVMPattern;
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
   LogicalResult
   matchAndRewrite(AsyncCommitGroupOp op, OpAdaptor adaptor,
@@ -1793,13 +2025,15 @@ void populateLoadStoreOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                        RewritePatternSet &patterns,
                                        ModuleAxisInfoAnalysis &axisInfoAnalysis,
                                        PatternBenefit benefit) {
-  patterns.add<AtomicCASOpConversion, AtomicRMWOpConversion, LoadOpConversion,
-               StoreOpConversion, BufferLoadOpConversion,
-               BufferLoadToLocalOpConversion, BufferStoreOpConversion,
-               BufferAtomicRMWOpConversion, AsyncCopyGlobalToLocalOpConversion,
-               BufferAtomicCASOpConversion>(typeConverter, targetInfo,
-                                            axisInfoAnalysis, benefit);
+  patterns
+      .add<AtomicCASOpConversion, AtomicRMWOpConversion, LoadOpConversion,
+           StoreOpConversion, BufferLoadOpConversion,
+           BufferLoadToLocalOpConversion, BufferStoreOpConversion,
+           BufferAtomicRMWOpConversion, AsyncCopyGlobalToLocalOpConversion,
+           AsyncTDMCopyGlobalToLocalOpConversion, BufferAtomicCASOpConversion>(
+          typeConverter, targetInfo, axisInfoAnalysis, benefit);
   patterns.add<AsyncWaitOpConversion>(typeConverter, targetInfo, benefit);
+  patterns.add<AsyncTDMWaitConversion>(typeConverter, benefit);
   patterns.add<AsyncCommitGroupOpConversion>(typeConverter, benefit);
 }
 } // namespace mlir::triton::AMD

@@ -35,19 +35,6 @@ bool squareSublayoutIsIdentity(const LinearLayout &ll,
       ll, dimNames, [](int b, int32_t basis) { return basis == (1 << b); });
 }
 
-bool squareSublayoutIsPermutation(const LinearLayout &ll,
-                                  ArrayRef<StringAttr> dimNames) {
-  int32_t mask = 0;
-  return checkSquareSublayout(ll, dimNames, [&](int b, int32_t basis) {
-    if (!llvm::isPowerOf2_32(basis))
-      return false;
-    if (mask & basis)
-      return false; // check if this bit is already set
-    mask |= basis;
-    return true;
-  });
-}
-
 LinearLayout
 ensureLayoutNotLargerThan(const LinearLayout &layout,
                           const llvm::SmallDenseMap<StringAttr, int64_t> &shape,
@@ -109,9 +96,13 @@ ensureLayoutNotLargerThan(const LinearLayout &layout,
     }
     bases[kRegister] = std::move(newBasesRegister);
   }
+  auto outDims = layout.getOutDims();
+  for (auto &[outDim, outDimSize] : outDims) {
+    outDimSize = std::min<int32_t>(outDimSize, shape.lookup(outDim));
+  }
 
-  return LinearLayout(std::move(bases),
-                      llvm::to_vector(layout.getOutDimNames()));
+  return LinearLayout(std::move(bases), std::move(outDims),
+                      /*requireSurjective=*/false);
 }
 
 // For each out-dim d, ensure the layout's out-size (i.e. its codomain) is no
@@ -293,10 +284,15 @@ ColumnAction actionRemoveBroadcastedRegs(const LinearLayout &layout) {
   return ColumnAction(permOrder, kReg, bases.size());
 }
 std::pair<int64_t, ColumnAction>
-actionAdditiveStrides(const LinearLayout &layout, uint64_t maskSpanOffsets) {
+actionAdditiveStrides(const LinearLayout &layout, const LinearLayout addrLayout,
+                      uint64_t maskSpanOffsets) {
   // We are looking to put at the front (after any zeros) any basis that does
   // not intersect with any bit moved by any basis in kLane / kWarp
   // and that is not moved by any affine offset
+
+  // Note this function assumes that if any registers are used in the addrLayout
+  // of the layout (as in ldmatrix/stmatrix) they will be the first non-zero
+  // registers within `layout`
   assert(layout.getNumInDims() != 0);
   auto kReg = *layout.getInDimNames().begin();
   assert(kReg.str() == "register");
@@ -304,15 +300,16 @@ actionAdditiveStrides(const LinearLayout &layout, uint64_t maskSpanOffsets) {
   auto kWarp = StringAttr::get(kReg.getContext(), "warp");
   assert(layout.getNumOutDims() == 1);
   uint32_t bits = maskSpanOffsets;
-  for (auto dim : {kLane, kWarp}) {
-    const auto &bases = layout.getBases().lookup(dim);
+  llvm::SetVector<uint32_t> tileBases;
+  for (auto bases : llvm::make_second_range(addrLayout.getBases())) {
     for (auto basis : bases) {
       bits |= basis[0];
+      tileBases.insert(basis[0]);
     }
   }
   SmallVector<size_t> front, back;
   for (auto [idx, basis] : llvm::enumerate(layout.getBases().lookup(kReg))) {
-    if ((basis[0] & bits) == 0) {
+    if ((basis[0] & bits) == 0 || tileBases.contains(basis[0])) {
       front.push_back(idx);
     } else {
       back.push_back(idx);
@@ -444,6 +441,125 @@ LinearLayout transposeLinearLayout(LinearLayout layout, ArrayRef<int> order) {
   }
   return LinearLayout(std::move(namedBases),
                       to_vector(layout.getOutDimNames()));
+}
+
+std::pair<int, ColumnAction>
+largestVectorisation(MLIRContext *ctx, const LinearLayout &cvt, int bitwidth,
+                     std::optional<int> maybeMaxVecElems) {
+  // Find the largest vectorisation we can use:
+  auto S = [ctx](StringRef str) { return StringAttr::get(ctx, str); };
+  StringAttr kReg = S("register");
+  StringAttr kOffset = S("offset");
+  LinearLayout quot;
+  LinearLayout tile;
+  ColumnAction permutation;
+  // If there are restrictions on the vectorisation, we don't allow
+  // permutations.
+  auto allowPerm = !maybeMaxVecElems.has_value();
+  auto maxVecElems = maybeMaxVecElems.value_or(128 / bitwidth);
+  for (int v = maxVecElems; v >= 1; v /= 2) {
+    tile = LinearLayout::identity1D(v, kReg, kOffset);
+    auto maybePerm = regPermForDivide(cvt, tile, /*left=*/true);
+    if (!maybePerm) {
+      continue;
+    }
+    permutation = *maybePerm;
+    if (!allowPerm && !permutation.isIdentity()) {
+      continue;
+    }
+    auto newCvt = permutation.apply(cvt);
+    auto maybeQuot = divideLeft(newCvt, tile);
+    if (!maybeQuot) {
+      continue;
+    }
+    return {v, permutation};
+  }
+  llvm_unreachable("Vectorization < 1 is not valid");
+}
+
+std::optional<LinearLayout> getReps(const LinearLayout &cvt,
+                                    const LinearLayout &tile) {
+
+  // Ensure tile out-dims are subset of cvt out-dims.
+  for (auto od : tile.getOutDimNames())
+    assert(cvt.hasOutDim(od) && "tile out-dims must be contained in cvt");
+
+  // Precompute tile out-dim bit-widths.
+  llvm::SmallDenseMap<StringAttr, int> outBLog2;
+  for (StringAttr od : cvt.getOutDimNames())
+    outBLog2[od] = tile.hasOutDim(od) ? tile.getOutDimSizeLog2(od) : 0;
+
+  // Build a per-out-dimension mask by OR-ing all tile bases that touch it.
+  llvm::SmallDenseMap<StringAttr, int32_t> tileMaskPerOutDim;
+  for (StringAttr od : cvt.getOutDimNames())
+    tileMaskPerOutDim[od] = 0;
+  for (auto &[inDim, inBases] : tile.getBases()) {
+    (void)inDim;
+    for (auto &basis : inBases) {
+      int idx = 0;
+      for (StringAttr od : tile.getOutDimNames()) {
+        tileMaskPerOutDim[od] |= basis[idx++];
+      }
+    }
+  }
+
+  // Build reps with the same in/out dims as cvt, but zeroing out the leading
+  // inB bases (per in-dim) and keeping the remainder bases unchanged from cvt.
+  LinearLayout::BasesT repsBases;
+  for (StringAttr id : cvt.getInDimNames()) {
+    int inA = cvt.getInDimSizeLog2(id);
+    int inB = tile.hasInDim(id) ? tile.getInDimSizeLog2(id) : 0;
+    if (inB > inA) {
+      return std::nullopt;
+    }
+
+    std::vector<std::vector<int32_t>> basesForDim;
+    basesForDim.reserve(inA);
+
+    // 1) Validate the starting bases match exactly.
+    for (int i = 0; i < inB; ++i) {
+      for (StringAttr od : cvt.getOutDimNames()) {
+        int a = cvt.getBasis(id, i, od);
+        int b = tile.getBasis(id, i, od);
+        if (a != b) {
+          return std::nullopt;
+        }
+      }
+    }
+
+    // 2) Validate no overlap: the remaining cvt bases must have zeros in all
+    //    tile-bit positions (computed as OR of all tile bases) for each
+    //    out-dim.
+    for (int i = inB; i < inA; ++i) {
+      for (StringAttr od : cvt.getOutDimNames()) {
+        int32_t mask = tileMaskPerOutDim.lookup(od);
+        if (mask == 0)
+          continue;
+        int v = cvt.getBasis(id, i, od);
+        if ((v & mask) != 0) {
+          return std::nullopt;
+        }
+      }
+    }
+
+    // 3) Emit reps bases: first inB as all-zeros; remainder copied from cvt.
+    for (int i = 0; i < inB; ++i) {
+      std::vector<int32_t> zero(cvt.getNumOutDims(), 0);
+      basesForDim.push_back(std::move(zero));
+    }
+    for (int i = inB; i < inA; ++i) {
+      std::vector<int32_t> keep;
+      keep.reserve(cvt.getNumOutDims());
+      for (StringAttr od : cvt.getOutDimNames())
+        keep.push_back(cvt.getBasis(id, i, od));
+      basesForDim.push_back(std::move(keep));
+    }
+
+    repsBases[id] = std::move(basesForDim);
+  }
+
+  return LinearLayout(std::move(repsBases), cvt.getOutDims(),
+                      /*requireSurjective=*/false);
 }
 
 } // namespace mlir::triton
